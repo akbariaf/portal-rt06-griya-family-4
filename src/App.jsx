@@ -2532,7 +2532,7 @@ function KeuanganView({
         </div>
         <div class="sign-col">
           <div>Cibitung, ${kw.tglBayar}<br/>Bendahara RT. 06</div>
-          <div class="sign-name">Ibu Siti Aminah, S.E.</div>
+          <div class="sign-name">Erwin Sulistyo</div>
         </div>
       </div>
     `;
@@ -2615,11 +2615,11 @@ function KeuanganView({
       <div class="sign-grid">
         <div class="sign-col">
           <div>Mengetahui,<br/>Ketua RT. 06 / RW. 016</div>
-          <div class="sign-name">Bpk. H. Ahmad Fauzi</div>
+          <div class="sign-name">Jaidin Maulana</div>
         </div>
         <div class="sign-col">
           <div>Cibitung, ${new Date().toISOString().split('T')[0]}<br/>Bendahara RT. 06</div>
-          <div class="sign-name">Ibu Siti Aminah, S.E.</div>
+          <div class="sign-name">Erwin Sulistyo</div>
         </div>
       </div>
     `;
