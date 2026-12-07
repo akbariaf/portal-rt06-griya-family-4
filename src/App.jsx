@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { supabase } from './lib/supabaseClient';
+import { loginWithUsernamePin, restorePortalSession, getPortalProfile, logoutPortal, managePortalAccounts } from './services/portalAuth';
 import {
   Home,
   Users,
@@ -116,12 +118,6 @@ const INITIAL_WARGA = [
   { id: 'w10', noRumah: 'C3 / 02', blok: 'C3', namaKK: 'Bpk. Rudi Hartono', statusHuni: 'Tetap', iuranWajib: 50000 },
   { id: 'w11', noRumah: 'C3 / 03', blok: 'C3', namaKK: 'Ibu Ratna Sari', statusHuni: 'Tetap', iuranWajib: 50000 },
   { id: 'w12', noRumah: 'C3 / 04', blok: 'C3', namaKK: 'Bpk. Joko Susilo', statusHuni: 'Tetap', iuranWajib: 50000 }
-];
-
-const INITIAL_AKUN_WARGA = [
-  { id: 'ak1', noRumah: 'C1 / 02', namaKK: 'Bpk. Budi Santoso', username: 'c102', pin: '1102', aktif: true },
-  { id: 'ak2', noRumah: 'C2 / 01', namaKK: 'Bpk. Eko Purnomo', username: 'c201', pin: '2201', aktif: true },
-  { id: 'ak3', noRumah: 'C3 / 01', namaKK: 'Bpk. Agus Salim', username: 'c301', pin: '3301', aktif: true }
 ];
 
 const INITIAL_IURAN_PAYMENTS = [
@@ -371,6 +367,58 @@ const INITIAL_MENUS = [
 ];
 
 // ============================================================================
+// KONEKSI DATABASE SUPABASE (OTOMATIS AKTIF JIKA ENV TERPASANG)
+// ============================================================================
+const getEnvVar = (key) => {
+  try {
+    if (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env[key]) {
+      return String(import.meta.env[key]).trim();
+    }
+  } catch {
+    // Abaikan jika bukan konteks Vite
+  }
+  try {
+    if (typeof window !== 'undefined' && window.__RT06_SUPABASE_ENV__?.[key]) {
+      return String(window.__RT06_SUPABASE_ENV__[key]).trim();
+    }
+  } catch {
+    // Abaikan error akses window
+  }
+  return '';
+};
+
+const SUPABASE_URL = getEnvVar('VITE_SUPABASE_URL');
+const SUPABASE_ANON_KEY = getEnvVar('VITE_SUPABASE_ANON_KEY');
+const isSupabaseConfigured = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
+
+const supabaseRest = async (table, { method = 'GET', query = '', body = null } = {}) => {
+  if (!isSupabaseConfigured) {
+    throw new Error('Konfigurasi VITE_SUPABASE_URL atau VITE_SUPABASE_ANON_KEY belum diatur.');
+  }
+  const baseUrl = SUPABASE_URL.replace(/\/+$/, '');
+  const endpoint = `${baseUrl}/rest/v1/${table}${query ? `?${query}` : ''}`;
+  const response = await fetch(endpoint, {
+    method,
+    headers: {
+      apikey: SUPABASE_ANON_KEY,
+      Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+      'Content-Type': 'application/json',
+      Prefer: method === 'POST' || method === 'PATCH' ? 'return=representation' : 'return=minimal'
+    },
+    body: body ? JSON.stringify(body) : undefined
+  });
+
+  if (!response.ok) {
+    const errText = await response.text();
+    throw new Error(errText || `HTTP ${response.status} pada tabel ${table}`);
+  }
+
+  if (response.status === 204) return null;
+  const text = await response.text();
+  return text ? JSON.parse(text) : null;
+};
+
+// ============================================================================
 // FUNGSI BANTUAN FORMAT & TANGGAL
 // ============================================================================
 const formatRupiah = (angka) => {
@@ -430,19 +478,44 @@ const getMonthsBetween = (startYm, endYm) => {
 // KOMPONEN UTAMA APLIKASI
 // ============================================================================
 export default function App() {
-  const [currentUser, setCurrentUser] = useState(() => {
-    try {
-      const saved = localStorage.getItem('rt06_gf4_user');
-      return saved ? JSON.parse(saved) : null;
-    } catch {
-      return null;
-    }
-  });
+  const [currentUser, setCurrentUser] = useState(null);
 
   const [activeTab, setActiveTab] = useState('beranda');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [showLoginModal, setShowLoginModal] = useState(false);
   const [notification, setNotification] = useState(null);
+
+  useEffect(() => {
+    let mounted = true;
+    // Hapus cache akun/PIN versi lama dari browser; identitas login kini berasal dari Supabase Auth.
+    localStorage.removeItem('rt06_gf4_user');
+    localStorage.removeItem('rt06_gf4_akun_warga');
+    restorePortalSession().then((profile) => {
+      if (mounted) setCurrentUser(profile);
+    }).catch((error) => console.error('Gagal memulihkan sesi Portal RT:', error));
+
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!mounted) return;
+      if (!session) {
+        setCurrentUser(null);
+        return;
+      }
+      // Jalankan RPC setelah callback auth selesai agar tidak terjadi deadlock Supabase Auth.
+      Promise.resolve().then(async () => {
+        try {
+          const profile = await getPortalProfile();
+          if (mounted) setCurrentUser(profile);
+        } catch (error) {
+          console.error('Gagal memuat profil Portal RT:', error);
+          if (mounted) setCurrentUser(null);
+        }
+      });
+    });
+    return () => {
+      mounted = false;
+      authListener.subscription.unsubscribe();
+    };
+  }, []);
 
   const [menuItems, setMenuItems] = useState(() => {
     try {
@@ -486,15 +559,6 @@ export default function App() {
       return saved ? JSON.parse(saved) : INITIAL_WARGA;
     } catch {
       return INITIAL_WARGA;
-    }
-  });
-
-  const [akunWargaList, setAkunWargaList] = useState(() => {
-    try {
-      const saved = localStorage.getItem('rt06_gf4_akun_warga');
-      return saved ? JSON.parse(saved) : INITIAL_AKUN_WARGA;
-    } catch {
-      return INITIAL_AKUN_WARGA;
     }
   });
 
@@ -572,13 +636,11 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem('rt06_gf4_user', JSON.stringify(currentUser));
       localStorage.setItem('rt06_gf4_menus_v3', JSON.stringify(menuItems));
       localStorage.setItem('rt06_gf4_bloks', JSON.stringify(bloks));
       localStorage.setItem('rt06_gf4_periodes', JSON.stringify(periodeList));
       localStorage.setItem('rt06_gf4_profile', JSON.stringify(profile));
       localStorage.setItem('rt06_gf4_warga', JSON.stringify(wargaList));
-      localStorage.setItem('rt06_gf4_akun_warga', JSON.stringify(akunWargaList));
       localStorage.setItem('rt06_gf4_iuran_v3', JSON.stringify(iuranPayments));
       localStorage.setItem('rt06_gf4_kas_v3', JSON.stringify(kasLainnya));
       localStorage.setItem('rt06_gf4_programs', JSON.stringify(programs));
@@ -591,13 +653,11 @@ export default function App() {
       // Abaikan error penyimpanan kuota browser
     }
   }, [
-    currentUser,
     menuItems,
     bloks,
     periodeList,
     profile,
     wargaList,
-    akunWargaList,
     iuranPayments,
     kasLainnya,
     programs,
@@ -607,6 +667,159 @@ export default function App() {
     suratList,
     pengumuman
   ]);
+
+  const [isSyncingDb, setIsSyncingDb] = useState(false);
+
+  // Memuat sinkronisasi awal secara aman jika layanan cloud eksternal tersedia di proyek lokal
+  useEffect(() => {
+    let isMounted = true;
+
+    async function loadCloudIfAvailable() {
+      try {
+        setIsSyncingDb(true);
+        const customLoader =
+          typeof window !== 'undefined' ? window.__RT06_FETCH_PORTAL_DATA__ : null;
+        if (typeof customLoader !== 'function') return;
+
+        const db = await customLoader();
+        if (!isMounted || !db) return;
+
+        if (Array.isArray(db.blokList) && db.blokList.length > 0) {
+          setBloks(db.blokList);
+        }
+
+        if (Array.isArray(db.wargaList) && db.wargaList.length > 0) {
+          setWargaList(
+            db.wargaList.map((w, idx) => ({
+              id: w.id || `w-db-${idx}`,
+              noRumah: w.noRumah || w.no_rumah,
+              blok: w.blok,
+              namaKK: w.namaKK || w.nama_kk,
+              statusHuni: w.statusHuni || w.status_huni || 'Tetap',
+              iuranWajib: Number(w.iuranWajib || 50000)
+            }))
+          );
+        }
+
+        if (Array.isArray(db.pembayaranList) && db.pembayaranList.length > 0) {
+          setIuranPayments(
+            db.pembayaranList.map((p, idx) => ({
+              id: p.id || p.no_kwitansi || `IUR-DB-${idx + 1}`,
+              noRumah: p.noRumah || p.no_rumah,
+              namaKK: p.namaKK || p.nama_kk,
+              tipeTransaksi: p.tipeTransaksi || 'Iuran Bulanan',
+              periode: p.periode || 'Januari 2026',
+              nominal: Number(p.nominal ?? p.nominal_total ?? 50000),
+              rincian: p.rincian || {
+                sampah: Number(p.pos_sampah ?? 12000),
+                keamanan: Number(p.pos_keamanan ?? 23000),
+                kas_rt: Number(p.pos_kas_rt ?? 7000),
+                pju: Number(p.pos_pju ?? 6000),
+                kematian_rw: Number(p.pos_kematian_rw ?? 1000),
+                kas_rw: Number(p.pos_kas_rw ?? 1000)
+              },
+              tglBayar: p.tglBayar || p.tanggal_bayar,
+              metode: p.metode || p.metode_bayar || 'Transfer Bank',
+              statusVerifikasi:
+                p.statusVerifikasi ||
+                (p.status_verifikasi === 'Lunas' ? 'Terverifikasi' : p.status_verifikasi) ||
+                'Menunggu Verifikasi',
+              diinputOleh: p.diinputOleh || 'Database Cloud',
+              buktiNama: p.buktiNama || p.bukti_url || '',
+              buktiData: p.buktiData || p.bukti_url || ''
+            }))
+          );
+        }
+
+        if (Array.isArray(db.bukuKasList) && db.bukuKasList.length > 0) {
+          setKasLainnya(
+            db.bukuKasList.map((k, idx) => ({
+              id: k.id || `kas-db-${idx}`,
+              tanggal: k.tanggal,
+              keterangan: k.keterangan || k.uraian,
+              tipe:
+                k.tipe ||
+                (k.jenis_arus === 'Debet' || k.jenis_arus === 'masuk' ? 'debet' : 'credit'),
+              nominal: Number(k.nominal || 0),
+              kategori: k.kategori || k.kategori_pos || 'Kas RT',
+              jenisPengeluaran: k.jenisPengeluaran || k.tipe_pengeluaran || ''
+            }))
+          );
+        }
+
+        if (Array.isArray(db.inventarisList) && db.inventarisList.length > 0) {
+          setInventarisList(
+            db.inventarisList.map((inv, idx) => ({
+              id: inv.id || `inv-db-${idx}`,
+              nama: inv.nama || inv.nama_aset,
+              jumlah: Number(inv.jumlah || 1),
+              kondisi: inv.kondisi || 'Baik',
+              lokasi: inv.lokasi || '',
+              fotoData: inv.fotoData || inv.foto_url || '',
+              fotoNama: inv.fotoNama || ''
+            }))
+          );
+        }
+      } catch (err) {
+        console.error('Gagal memuat data cloud:', err);
+      } finally {
+        if (isMounted) setIsSyncingDb(false);
+      }
+    }
+
+    loadCloudIfAvailable();
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  const handleTambahIuranCloud = async (itemBaru) => {
+    setIuranPayments((prev) => [itemBaru, ...prev]);
+    try {
+      const saver =
+        typeof window !== 'undefined' ? window.__RT06_SIMPAN_IURAN__ : null;
+      if (typeof saver === 'function') {
+        await saver(itemBaru);
+        showNotification('Pembayaran iuran tersimpan ke database cloud.');
+      } else {
+        showNotification('Pembayaran iuran tersimpan di penyimpanan lokal.');
+      }
+    } catch (err) {
+      showNotification(`Tersimpan lokal, gagal sinkron ke cloud: ${err.message}`, 'error');
+    }
+  };
+
+  const handleTambahKasCloud = async (kasBaru) => {
+    setKasLainnya((prev) => [kasBaru, ...prev]);
+    try {
+      const saver =
+        typeof window !== 'undefined' ? window.__RT06_SIMPAN_KAS__ : null;
+      if (typeof saver === 'function') {
+        await saver(kasBaru);
+        showNotification('Transaksi kas tersimpan ke database cloud.');
+      } else {
+        showNotification('Transaksi kas tersimpan di penyimpanan lokal.');
+      }
+    } catch (err) {
+      showNotification(`Tersimpan lokal, gagal sinkron ke cloud: ${err.message}`, 'error');
+    }
+  };
+
+  const handleTambahWargaCloud = async (wargaBaru) => {
+    setWargaList((prev) => [...prev, wargaBaru]);
+    try {
+      const saver =
+        typeof window !== 'undefined' ? window.__RT06_SIMPAN_WARGA__ : null;
+      if (typeof saver === 'function') {
+        await saver(wargaBaru);
+        showNotification('Data warga berhasil disimpan ke database cloud.');
+      } else {
+        showNotification('Data warga tersimpan di penyimpanan lokal.');
+      }
+    } catch (err) {
+      showNotification(`Tersimpan lokal, gagal sinkron ke cloud: ${err.message}`, 'error');
+    }
+  };
 
   const showNotification = (message, type = 'success') => {
     setNotification({ message, type });
@@ -814,9 +1027,14 @@ export default function App() {
             {isLoggedIn ? (
               <button
                 type="button"
-                onClick={() => {
-                  setCurrentUser(null);
-                  showNotification('Anda telah keluar dari akun.', 'info');
+                onClick={async () => {
+                  try {
+                    await logoutPortal();
+                    setCurrentUser(null);
+                    showNotification('Anda telah keluar dari akun.', 'info');
+                  } catch (error) {
+                    showNotification(error.message || 'Gagal keluar dari akun.', 'error');
+                  }
                 }}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold transition"
               >
@@ -957,13 +1175,14 @@ export default function App() {
             isWarga={isWarga}
             wargaList={wargaList}
             bloks={bloks}
-            setBloks={setBloks}
             periodeList={periodeList}
             setPeriodeList={setPeriodeList}
             iuranPayments={iuranPayments}
             setIuranPayments={setIuranPayments}
+            onTambahIuranCloud={handleTambahIuranCloud}
             kasLainnya={kasLainnya}
             setKasLainnya={setKasLainnya}
+            onTambahKasCloud={handleTambahKasCloud}
             inventarisList={inventarisList}
             setInventarisList={setInventarisList}
             financialSummary={financialSummary}
@@ -1039,30 +1258,24 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'warga' &&
-          (isPengurus ? (
-            <DatabaseWargaView
-              wargaList={wargaList}
-              setWargaList={setWargaList}
-              bloks={bloks}
-              setBloks={setBloks}
-              isAdmin={isAdmin}
-              showNotification={showNotification}
-            />
-          ) : (
-            <RestrictedAccessView
-              title="Database Warga Khusus Pengurus"
-              description="Data kepala keluarga dan nomor rumah warga hanya dapat diakses oleh pengurus RT. 06."
-              onOpenLogin={() => setShowLoginModal(true)}
-            />
-          ))}
+        {activeTab === 'warga' && (
+          <DatabaseWargaView
+            wargaList={wargaList}
+            setWargaList={setWargaList}
+            onTambahWargaCloud={handleTambahWargaCloud}
+            bloks={bloks}
+            setBloks={setBloks}
+            isAdmin={isAdmin}
+            isPengurus={isPengurus}
+            showNotification={showNotification}
+          />
+        )}
 
         {activeTab === 'akun_warga' &&
           (isAdmin || isKetuaRT ? (
             <KelolaAkunWargaView
               wargaList={wargaList}
-              akunWargaList={akunWargaList}
-              setAkunWargaList={setAkunWargaList}
+              currentUser={currentUser}
               showNotification={showNotification}
             />
           ) : (
@@ -1088,7 +1301,6 @@ export default function App() {
       {showLoginModal && (
         <LoginModal
           onClose={() => setShowLoginModal(false)}
-          akunWargaList={akunWargaList}
           onLoginSuccess={(userObj) => {
             setCurrentUser(userObj);
             setShowLoginModal(false);
@@ -1208,7 +1420,7 @@ function DashboardView({
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="bg-white p-5 rounded-2xl border border-slate-200">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-bold text-[#0F4C81] uppercase">1. Saldo Kas RT. 06</span>
+            <span className="text-xs font-bold text-[#0F4C81] uppercase">Saldo Kas RT. 06</span>
             <Wallet className="w-5 h-5 text-[#0F4C81]" />
           </div>
           {isLoggedIn ? (
@@ -1240,7 +1452,7 @@ function DashboardView({
 
         <div className="bg-white p-5 rounded-2xl border border-slate-200">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-bold text-amber-800 uppercase">2. Saldo Kas PJU</span>
+            <span className="text-xs font-bold text-amber-800 uppercase">Saldo Kas PJU</span>
             <Info className="w-5 h-5 text-amber-600" />
           </div>
           {isLoggedIn ? (
@@ -1266,7 +1478,7 @@ function DashboardView({
 
         <div className="bg-white p-5 rounded-2xl border border-slate-200">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-bold text-[#047857] uppercase">3. Saldo Kas Dana Kematian RT</span>
+            <span className="text-xs font-bold text-[#047857] uppercase">Saldo Kas Dana Kematian RT</span>
             <ShieldCheck className="w-5 h-5 text-[#047857]" />
           </div>
           {isLoggedIn ? (
@@ -1647,49 +1859,26 @@ function ProfilView({ profile, setProfile, isAdmin, isLoggedIn, onOpenLogin, sho
               </button>
               <button
                 type="submit"
-                className="px-5 py-2 rounded-xl bg-[#047857] text-white text-xs font-bold"
+                className="px-4 py-2 rounded-xl bg-[#047857] hover:bg-emerald-700 text-white text-xs font-bold"
               >
                 Simpan Profil
               </button>
             </div>
           </form>
         )}
-      </div>
 
-      {/* Struktur Pengurus */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-4">
-        <div className="flex items-center justify-between">
-          <h3 className="text-base font-bold text-slate-900">Struktur Pengurus {profile.namaRT}</h3>
-          {!isLoggedIn && (
-            <button
-              type="button"
-              onClick={onOpenLogin}
-              className="text-xs font-semibold text-[#0F4C81] hover:underline"
-            >
-              Login untuk melihat nomor WA pengurus →
-            </button>
-          )}
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {profile.pengurus.map((pg) => (
-            <div key={pg.id} className="p-4 rounded-xl border border-slate-200 bg-slate-50/50 space-y-1.5">
-              <span className="inline-block px-2.5 py-0.5 rounded bg-blue-50 text-[#0F4C81] text-[11px] font-bold">
-                {pg.jabatan}
-              </span>
-              <p className="text-sm font-bold text-slate-900 pt-1">{pg.nama}</p>
-              <p className="text-xs text-slate-600">Rumah: {pg.blok || '-'}</p>
-              {isLoggedIn ? (
-                <p className="text-xs font-semibold text-[#047857] flex items-center gap-1 pt-0.5">
-                  <Phone className="w-3.5 h-3.5" /> {pg.wa || '-'}
-                </p>
-              ) : (
-                <p className="text-[11px] text-slate-400 flex items-center gap-1 pt-0.5">
-                  <Lock className="w-3 h-3" /> No. WA disembunyikan sebelum login
-                </p>
-              )}
-            </div>
-          ))}
+        <div className="space-y-3 pt-2 border-t border-slate-200">
+          <h3 className="text-sm font-bold text-slate-900">Susunan Pengurus {profile.namaRT}</h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {profile.pengurus.map((pg) => (
+              <div key={pg.id} className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-1">
+                <span className="text-[11px] font-bold text-[#0F4C81] uppercase">{pg.jabatan}</span>
+                <p className="text-sm font-bold text-slate-900">{pg.nama}</p>
+                <p className="text-xs text-slate-600">Rumah: {pg.blok}</p>
+                <p className="text-xs text-slate-500">WA: {pg.wa}</p>
+              </div>
+            ))}
+          </div>
         </div>
       </div>
     </div>
@@ -1697,7 +1886,7 @@ function ProfilView({ profile, setProfile, isAdmin, isLoggedIn, onOpenLogin, sho
 }
 
 // ============================================================================
-// KEUANGAN, IURAN, MATRIKS TAHUNAN, KWITANSI & BUKU KAS UMUM
+// KEUANGAN & IURAN
 // ============================================================================
 function KeuanganView({
   currentUser,
@@ -1713,9 +1902,10 @@ function KeuanganView({
   setPeriodeList,
   iuranPayments,
   setIuranPayments,
+  onTambahIuranCloud,
   kasLainnya,
   setKasLainnya,
-  inventarisList,
+  onTambahKasCloud,
   setInventarisList,
   financialSummary,
   pengumuman,
@@ -1723,44 +1913,31 @@ function KeuanganView({
   onOpenLogin,
   showNotification
 }) {
-  const canManageFinance = isBendahara || isAdmin;
+  const canManageFinance = isPengurus;
   const [subTab, setSubTab] = useState('status_iuran');
-
-  const [selectedPeriode, setSelectedPeriode] = useState(
-    periodeList.includes('Februari 2026') ? 'Februari 2026' : periodeList[0] || 'Januari 2026'
-  );
+  const [selectedPeriode, setSelectedPeriode] = useState(() => {
+    return periodeList[0] || 'Januari 2026';
+  });
   const [filterBlok, setFilterBlok] = useState('SEMUA');
   const [filterStatusIuran, setFilterStatusIuran] = useState('SEMUA');
 
-  const [matriksTahun, setMatriksTahun] = useState('2026');
-  const [matriksBulanFilter, setMatriksBulanFilter] = useState('SEMUA');
-  const [matriksBlokFilter, setMatriksBlokFilter] = useState('SEMUA');
-  const [matriksSearch, setMatriksSearch] = useState('');
-
-  const [detailLunasModal, setDetailLunasModal] = useState(null);
-  const [kwitansiModal, setKwitansiModal] = useState(null);
-  const [previewBukti, setPreviewBukti] = useState(null);
-
-  const [searchRiwayat, setSearchRiwayat] = useState('');
-  const [filterRiwayatPeriode, setFilterRiwayatPeriode] = useState('SEMUA');
-  const [filterRiwayatStatus, setFilterRiwayatStatus] = useState('SEMUA');
-  const [filterRiwayatMetode, setFilterRiwayatMetode] = useState('SEMUA');
-
-  const [searchKas, setSearchKas] = useState('');
-  const [filterKasTipe, setFilterKasTipe] = useState('SEMUA');
-  const [filterKasKategori, setFilterKasKategori] = useState('SEMUA');
-  const [filterKasBulan, setFilterKasBulan] = useState('');
-
-  const [showReportModal, setShowReportModal] = useState(false);
-  const [reportScope, setReportScope] = useState('bulanan');
-  const [reportMonthYm, setReportMonthYm] = useState(parsePeriodeToMonthValue(selectedPeriode));
-  const [reportYearStr, setReportYearStr] = useState('2026');
-
   const [showPaymentForm, setShowPaymentForm] = useState(false);
   const [editingPaymentId, setEditingPaymentId] = useState(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+  const [previewBukti, setPreviewBukti] = useState(null);
+  const [detailLunasModal, setDetailLunasModal] = useState(null);
+  const [kwitansiModal, setKwitansiModal] = useState(null);
+  const [showReportModal, setShowReportModal] = useState(false);
+  const [reportScope, setReportScope] = useState('bulanan');
+  const [reportMonthYm, setReportMonthYm] = useState(() => parsePeriodeToMonthValue(periodeList[0] || 'Januari 2026'));
+  const [reportYearStr, setReportYearStr] = useState('2026');
+  const [validationError, setValidationError] = useState('');
+
   const [formNoRumah, setFormNoRumah] = useState(isWarga ? currentUser.noRumah : '');
   const [formNamaKK, setFormNamaKK] = useState(isWarga ? currentUser.name : '');
-  const [formPeriodeMonth, setFormPeriodeMonth] = useState('2026-01');
+  const [formPeriodeMonth, setFormPeriodeMonth] = useState(() =>
+    parsePeriodeToMonthValue(periodeList[0] || 'Januari 2026')
+  );
   const [formRincian, setFormRincian] = useState({
     sampah: 12000,
     keamanan: 23000,
@@ -1773,12 +1950,14 @@ function KeuanganView({
   const [formMetode, setFormMetode] = useState('Transfer Bank');
   const [formBuktiNama, setFormBuktiNama] = useState('');
   const [formBuktiData, setFormBuktiData] = useState('');
-  const [validationError, setValidationError] = useState('');
 
-  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
-  const [confirmDeleteKasId, setConfirmDeleteKasId] = useState(null);
+  const [searchRiwayat, setSearchRiwayat] = useState('');
+  const [filterRiwayatPeriode, setFilterRiwayatPeriode] = useState('SEMUA');
+  const [filterRiwayatStatus, setFilterRiwayatStatus] = useState('SEMUA');
+  const [filterRiwayatMetode, setFilterRiwayatMetode] = useState('SEMUA');
 
   const [editingKasId, setEditingKasId] = useState(null);
+  const [confirmDeleteKasId, setConfirmDeleteKasId] = useState(null);
   const [kasKeterangan, setKasKeterangan] = useState('');
   const [kasTipe, setKasTipe] = useState('credit');
   const [kasKategori, setKasKategori] = useState('Kas RT');
@@ -1788,89 +1967,70 @@ function KeuanganView({
   const [kasNominal, setKasNominal] = useState('');
   const [kasTanggal, setKasTanggal] = useState(new Date().toISOString().split('T')[0]);
 
-  const formNominal = useMemo(() => {
-    return (
-      Number(formRincian.sampah || 0) +
-      Number(formRincian.keamanan || 0) +
-      Number(formRincian.kas_rt || 0) +
-      Number(formRincian.pju || 0) +
-      Number(formRincian.kematian_rw || 0) +
-      Number(formRincian.kas_rw || 0)
-    );
-  }, [formRincian]);
+  const [searchKas, setSearchKas] = useState('');
+  const [filterKasTipe, setFilterKasTipe] = useState('SEMUA');
+  const [filterKasKategori, setFilterKasKategori] = useState('SEMUA');
+  const [filterKasBulan, setFilterKasBulan] = useState('');
+
+  const [matriksTahun, setMatriksTahun] = useState('2026');
+  const [matriksBulanFilter, setMatriksBulanFilter] = useState('SEMUA');
+  const [matriksBlokFilter, setMatriksBlokFilter] = useState('SEMUA');
+  const [matriksSearch, setMatriksSearch] = useState('');
 
   useEffect(() => {
-    if (isWarga && !editingPaymentId) {
-      setFormNoRumah(currentUser.noRumah);
-      setFormNamaKK(currentUser.name);
-      const unpaidBefore = getMonthsBetween('2026-01', '2027-01').find(
-        (m) =>
-          !iuranPayments.some(
-            (p) =>
-              p.noRumah.trim().toLowerCase() === currentUser.noRumah.trim().toLowerCase() &&
-              p.tipeTransaksi === 'Iuran Bulanan' &&
-              parsePeriodeToMonthValue(p.periode) === m.ym
-          )
-      );
-      if (unpaidBefore) setFormPeriodeMonth(unpaidBefore.ym);
+    if (isWarga && currentUser) {
+      setFormNoRumah(currentUser.noRumah || '');
+      setFormNamaKK(currentUser.name || '');
     }
-  }, [isWarga, currentUser, editingPaymentId, iuranPayments]);
+  }, [isWarga, currentUser]);
 
-  const formattedFormPeriode = useMemo(() => formatMonthValueToPeriode(formPeriodeMonth), [formPeriodeMonth]);
+  const formNominal = useMemo(() => {
+    return Object.values(formRincian).reduce((acc, v) => acc + Number(v || 0), 0);
+  }, [formRincian]);
+
+  const formattedFormPeriode = useMemo(() => {
+    return formatMonthValueToPeriode(formPeriodeMonth);
+  }, [formPeriodeMonth]);
 
   const existingDuplicatePayment = useMemo(() => {
-    const cleanRumah = formNoRumah.trim().toLowerCase();
-    if (!cleanRumah || !formPeriodeMonth) return null;
-    const targetPeriode = formatMonthValueToPeriode(formPeriodeMonth).toLowerCase();
-    return iuranPayments.find(
-      (item) =>
-        item.id !== editingPaymentId &&
-        item.noRumah.trim().toLowerCase() === cleanRumah &&
-        (item.periode.trim().toLowerCase() === targetPeriode ||
-          parsePeriodeToMonthValue(item.periode) === formPeriodeMonth) &&
-        item.tipeTransaksi === 'Iuran Bulanan'
+    if (!formNoRumah.trim() || !formPeriodeMonth) return null;
+    const targetLabel = formatMonthValueToPeriode(formPeriodeMonth);
+    return (
+      iuranPayments.find(
+        (p) =>
+          p.id !== editingPaymentId &&
+          p.noRumah.toLowerCase() === formNoRumah.trim().toLowerCase() &&
+          p.tipeTransaksi === 'Iuran Bulanan' &&
+          (p.periode.toLowerCase() === targetLabel.toLowerCase() ||
+            parsePeriodeToMonthValue(p.periode) === formPeriodeMonth)
+      ) || null
     );
-  }, [iuranPayments, formNoRumah, formPeriodeMonth, editingPaymentId]);
+  }, [formNoRumah, formPeriodeMonth, iuranPayments, editingPaymentId]);
 
   const unpaidPreviousPeriods = useMemo(() => {
-    const cleanRumah = formNoRumah.trim().toLowerCase();
-    if (!cleanRumah || !formPeriodeMonth || editingPaymentId) return [];
-    const earlierMonths = getMonthsBetween('2026-01', formPeriodeMonth);
-    return earlierMonths.filter(
-      (m) =>
-        !iuranPayments.some(
-          (p) =>
-            p.noRumah.trim().toLowerCase() === cleanRumah &&
-            p.tipeTransaksi === 'Iuran Bulanan' &&
-            parsePeriodeToMonthValue(p.periode) === m.ym
-        )
-    );
-  }, [iuranPayments, formNoRumah, formPeriodeMonth, editingPaymentId]);
+    if (!formNoRumah.trim() || !formPeriodeMonth || editingPaymentId) return [];
+    const sortedPaidMonths = iuranPayments
+      .filter(
+        (p) =>
+          p.noRumah.toLowerCase() === formNoRumah.trim().toLowerCase() &&
+          p.tipeTransaksi === 'Iuran Bulanan'
+      )
+      .map((p) => parsePeriodeToMonthValue(p.periode))
+      .filter(Boolean)
+      .sort();
 
-  const handleSelectRumahForm = (noRumahVal) => {
-    setFormNoRumah(noRumahVal);
+    if (sortedPaidMonths.length === 0) return [];
+    const lastPaidYm = sortedPaidMonths[sortedPaidMonths.length - 1];
+    if (formPeriodeMonth <= lastPaidYm) return [];
+    return getMonthsBetween(lastPaidYm, formPeriodeMonth);
+  }, [formNoRumah, formPeriodeMonth, iuranPayments, editingPaymentId]);
+
+  const handleSelectRumahForm = (val) => {
+    setFormNoRumah(val);
     setValidationError('');
-    const found = wargaList.find((w) => w.noRumah.toLowerCase() === noRumahVal.trim().toLowerCase());
-    if (found) {
-      setFormNamaKK(found.namaKK);
-      setFormRincian({
-        sampah: 12000,
-        keamanan: 23000,
-        kas_rt: 7000,
-        pju: 6000,
-        kematian_rw: 1000,
-        kas_rw: 1000
-      });
-      const oldestUnpaid = getMonthsBetween('2026-01', '2027-01').find(
-        (m) =>
-          !iuranPayments.some(
-            (p) =>
-              p.noRumah.trim().toLowerCase() === found.noRumah.trim().toLowerCase() &&
-              p.tipeTransaksi === 'Iuran Bulanan' &&
-              parsePeriodeToMonthValue(p.periode) === m.ym
-          )
-      );
-      if (oldestUnpaid) setFormPeriodeMonth(oldestUnpaid.ym);
+    const matched = wargaList.find((w) => w.noRumah.toLowerCase() === val.trim().toLowerCase());
+    if (matched) {
+      setFormNamaKK(matched.namaKK);
     }
   };
 
@@ -1904,7 +2064,7 @@ function KeuanganView({
     setShowPaymentForm(false);
   };
 
-  const handleSavePayment = (e) => {
+  const handleSavePayment = async (e) => {
     e.preventDefault();
     setValidationError('');
     if (!formNoRumah.trim() || !formNamaKK.trim() || formNominal <= 0 || !formPeriodeMonth) return;
@@ -1930,26 +2090,29 @@ function KeuanganView({
     }
 
     if (editingPaymentId) {
+      const updatedRecord = {
+        id: editingPaymentId,
+        noRumah: formNoRumah.trim(),
+        namaKK: formNamaKK.trim(),
+        tipeTransaksi: 'Iuran Bulanan',
+        periode: periodeLabel,
+        nominal: Number(formNominal),
+        rincian: { ...formRincian },
+        tglBayar: formTglBayar,
+        metode: formMetode,
+        statusVerifikasi: canManageFinance ? 'Terverifikasi' : 'Menunggu Verifikasi',
+        diinputOleh: canManageFinance
+          ? isBendahara
+            ? 'Bendahara'
+            : 'Admin'
+          : `Warga (${currentUser.noRumah})`,
+        buktiNama: formBuktiNama,
+        buktiData: formBuktiData
+      };
       setIuranPayments((prev) =>
-        prev.map((item) =>
-          item.id === editingPaymentId
-            ? {
-                ...item,
-                noRumah: formNoRumah.trim(),
-                namaKK: formNamaKK.trim(),
-                tipeTransaksi: 'Iuran Bulanan',
-                periode: periodeLabel,
-                nominal: Number(formNominal),
-                rincian: { ...formRincian },
-                tglBayar: formTglBayar,
-                metode: formMetode,
-                buktiNama: formBuktiNama || item.buktiNama,
-                buktiData: formBuktiData || item.buktiData
-              }
-            : item
-        )
+        prev.map((item) => (item.id === editingPaymentId ? updatedRecord : item))
       );
-      showNotification('Data pembayaran iuran berhasil diperbarui.');
+      showNotification(`Pembayaran ${editingPaymentId} berhasil diperbarui.`);
     } else {
       const newRecord = {
         id: `IUR-${new Date().getFullYear()}-${String(iuranPayments.length + 1).padStart(3, '0')}`,
@@ -1970,7 +2133,11 @@ function KeuanganView({
         buktiNama: formBuktiNama,
         buktiData: formBuktiData
       };
-      setIuranPayments([newRecord, ...iuranPayments]);
+      if (typeof onTambahIuranCloud === 'function') {
+        await onTambahIuranCloud(newRecord);
+      } else {
+        setIuranPayments((prev) => [newRecord, ...prev]);
+      }
       showNotification(
         canManageFinance
           ? 'Pembayaran iuran bulanan berhasil dicatat & terverifikasi.'
@@ -2675,29 +2842,26 @@ function KeuanganView({
     setKasTanggal(new Date().toISOString().split('T')[0]);
   };
 
-  const handleSaveKasLainnya = (e) => {
+  const handleSaveKasLainnya = async (e) => {
     e.preventDefault();
     if (!kasKeterangan.trim() || !kasNominal) return;
     const isCredit = kasTipe === 'credit';
     const jenisKeluarVal = isCredit ? kasJenisPengeluaran : '';
 
     if (editingKasId) {
+      const updatedKas = {
+        id: editingKasId,
+        tanggal: kasTanggal,
+        keterangan: kasKeterangan.trim(),
+        tipe: kasTipe,
+        kategori: kasKategori,
+        jenisPengeluaran: jenisKeluarVal,
+        nominal: Number(kasNominal)
+      };
       setKasLainnya((prev) =>
-        prev.map((item) =>
-          item.id === editingKasId
-            ? {
-                ...item,
-                tanggal: kasTanggal,
-                keterangan: kasKeterangan.trim(),
-                tipe: kasTipe,
-                kategori: kasKategori,
-                jenisPengeluaran: jenisKeluarVal,
-                nominal: Number(kasNominal)
-              }
-            : item
-        )
+        prev.map((item) => (item.id === editingKasId ? updatedKas : item))
       );
-      showNotification('Catatan Buku Kas Umum berhasil diperbarui.');
+      showNotification('Transaksi Buku Kas Umum berhasil diperbarui.');
     } else {
       const newKas = {
         id: `kas-${Date.now()}`,
@@ -2708,7 +2872,11 @@ function KeuanganView({
         jenisPengeluaran: jenisKeluarVal,
         nominal: Number(kasNominal)
       };
-      setKasLainnya([newKas, ...kasLainnya]);
+      if (typeof onTambahKasCloud === 'function') {
+        await onTambahKasCloud(newKas);
+      } else {
+        setKasLainnya((prev) => [newKas, ...prev]);
+      }
 
       if (isCredit && kasJenisPengeluaran === 'Pembelian Aset / Inventaris' && kasAsetNama.trim() && setInventarisList) {
         const newAset = {
@@ -2759,24 +2927,24 @@ function KeuanganView({
 
   return (
     <div className="space-y-6">
-      {/* 3 Pos Utama */}
+      {/* 3 Pos Utama (Seragam dengan pos lainnya, tanpa nomor urut) */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="bg-[#0F4C81] text-white rounded-2xl p-5">
-          <p className="text-xs text-blue-200 font-bold uppercase">1. Saldo Kas RT. 06</p>
-          <p className="text-2xl font-extrabold mt-1">{formatRupiah(financialSummary.posKasRT.saldo)}</p>
-          <div className="text-[11px] text-blue-100 mt-1.5 space-y-0.5">
+        <div className="bg-white rounded-2xl p-5 border border-slate-200">
+          <p className="text-xs text-[#0F4C81] font-bold uppercase">Saldo Kas RT. 06</p>
+          <p className="text-2xl font-extrabold text-slate-900 mt-1">{formatRupiah(financialSummary.posKasRT.saldo)}</p>
+          <div className="text-[11px] text-slate-600 mt-1.5 space-y-0.5">
             <div>
-              Masuk: {formatRupiah(financialSummary.posKasRT.pemasukan)} • Keluar:{' '}
-              {formatRupiah(financialSummary.posKasRT.pengeluaran)}
+              Masuk: <span className="text-emerald-700 font-semibold">{formatRupiah(financialSummary.posKasRT.pemasukan)}</span> • Keluar:{' '}
+              <span className="text-red-600 font-semibold">{formatRupiah(financialSummary.posKasRT.pengeluaran)}</span>
             </div>
-            <div className="text-amber-300 font-semibold">
+            <div className="text-amber-700 font-semibold">
               Outstanding: {formatRupiah(financialSummary.posKasRT.outstanding)}
             </div>
           </div>
         </div>
 
-        <div className="bg-white rounded-2xl p-5 border-2 border-amber-500/30">
-          <p className="text-xs text-amber-800 font-bold uppercase">2. Saldo Kas PJU</p>
+        <div className="bg-white rounded-2xl p-5 border border-slate-200">
+          <p className="text-xs text-amber-800 font-bold uppercase">Saldo Kas PJU</p>
           <p className="text-2xl font-extrabold text-slate-900 mt-1">{formatRupiah(financialSummary.posPJU.saldo)}</p>
           <div className="text-[11px] text-slate-600 mt-1.5 space-y-0.5">
             <div>
@@ -2789,8 +2957,8 @@ function KeuanganView({
           </div>
         </div>
 
-        <div className="bg-white rounded-2xl p-5 border-2 border-[#047857]/30">
-          <p className="text-xs text-[#047857] font-bold uppercase">3. Saldo Kas Dana Kematian RT</p>
+        <div className="bg-white rounded-2xl p-5 border border-slate-200">
+          <p className="text-xs text-[#047857] font-bold uppercase">Saldo Kas Dana Kematian RT</p>
           <p className="text-2xl font-extrabold text-slate-900 mt-1">
             {formatRupiah(financialSummary.posKematianRT.saldo)}
           </p>
@@ -2806,7 +2974,7 @@ function KeuanganView({
       </div>
 
       {/* Card Tambahan: Iuran Sampah, Keamanan, Dana Kematian RW, Kas RW & Total Seluruh Saldo Kas */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         {['Iuran Sampah', 'Keamanan', 'Dana Kematian RW', 'Kas RW'].map((posTitle) => {
           const item = financialSummary.posBreakdown.find((p) => p.nama === posTitle) || {
             nama: posTitle,
@@ -2816,10 +2984,10 @@ function KeuanganView({
             outstanding: 0
           };
           return (
-            <div key={posTitle} className="bg-white rounded-2xl p-4 border border-slate-200">
-              <p className="text-[11px] font-bold text-slate-600 uppercase">{posTitle}</p>
-              <p className="text-lg font-extrabold text-slate-900 mt-1">{formatRupiah(item.saldo)}</p>
-              <div className="text-[10px] text-slate-500 mt-1 space-y-0.5">
+            <div key={posTitle} className="bg-white rounded-2xl p-5 border border-slate-200">
+              <p className="text-xs font-bold text-slate-600 uppercase">{posTitle}</p>
+              <p className="text-2xl font-extrabold text-slate-900 mt-1">{formatRupiah(item.saldo)}</p>
+              <div className="text-[11px] text-slate-600 mt-1.5 space-y-0.5">
                 <div>
                   Masuk <span className="text-emerald-700 font-semibold">{formatRupiah(item.pemasukan)}</span> • Keluar{' '}
                   <span className="text-red-600 font-semibold">{formatRupiah(item.pengeluaran)}</span>
@@ -2830,10 +2998,10 @@ function KeuanganView({
           );
         })}
 
-        <div className="bg-[#047857] text-white rounded-2xl p-4">
-          <p className="text-[11px] font-bold text-emerald-100 uppercase">Total Seluruh Saldo Kas</p>
-          <p className="text-lg font-extrabold mt-1">{formatRupiah(financialSummary.saldoAkhir)}</p>
-          <div className="text-[10px] text-emerald-100 mt-1 space-y-0.5">
+        <div className="bg-[#047857] text-white rounded-2xl p-5">
+          <p className="text-xs font-bold text-emerald-100 uppercase">Total Seluruh Saldo Kas</p>
+          <p className="text-2xl font-extrabold mt-1">{formatRupiah(financialSummary.saldoAkhir)}</p>
+          <div className="text-[11px] text-emerald-100 mt-1.5 space-y-0.5">
             <div>Total Masuk: {formatRupiah(financialSummary.totalPemasukan)}</div>
             <div>Total Keluar: {formatRupiah(financialSummary.totalKeluar)}</div>
           </div>
@@ -3203,7 +3371,7 @@ function KeuanganView({
                     className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-semibold text-slate-800 bg-white"
                   >
                     <option value="SEMUA">Semua Blok</option>
-                    {bloks.map((b) => (
+                    {(bloks|| []).map((b) => (
                       <option key={b} value={b}>
                         Blok {b}
                       </option>
@@ -3357,18 +3525,28 @@ function KeuanganView({
             <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 bg-slate-50 p-4 rounded-xl border border-slate-200">
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 flex-1">
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Filter Tahun</label>
-                  <select
-                    value={matriksTahun}
-                    onChange={(e) => setMatriksTahun(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-bold text-slate-900 bg-white"
-                  >
-                    {tahunOptions.map((yr) => (
-                      <option key={yr} value={yr}>
-                        Tahun {yr}
-                      </option>
-                    ))}
-                  </select>
+                  <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Filter Tahun (Year Picker)</label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      min="2020"
+                      max="2099"
+                      step="1"
+                      list="year-picker-options"
+                      value={matriksTahun}
+                      onChange={(e) => {
+                        const val = e.target.value.replace(/\D/g, '').slice(0, 4);
+                        setMatriksTahun(val || '2026');
+                      }}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-bold text-slate-900 bg-white"
+                      aria-label="Pilih Tahun"
+                    />
+                    <datalist id="year-picker-options">
+                      {tahunOptions.map((yr) => (
+                        <option key={yr} value={yr} />
+                      ))}
+                    </datalist>
+                  </div>
                 </div>
 
                 <div>
@@ -3395,7 +3573,7 @@ function KeuanganView({
                     className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-semibold text-slate-800 bg-white"
                   >
                     <option value="SEMUA">Semua Blok</option>
-                    {bloks.map((b) => (
+                    {(bloks|| []).map((b) => (
                       <option key={b} value={b}>
                         Blok {b}
                       </option>
@@ -3549,18 +3727,30 @@ function KeuanganView({
                   className="w-full pl-9 pr-3 py-2 rounded-lg border border-slate-300 text-xs bg-white"
                 />
               </div>
-              <select
-                value={filterRiwayatPeriode}
-                onChange={(e) => setFilterRiwayatPeriode(e.target.value)}
-                className="px-3 py-2 rounded-lg border border-slate-300 text-xs font-semibold bg-white"
-              >
-                <option value="SEMUA">Semua Periode</option>
-                {periodeList.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="month"
+                  value={filterRiwayatPeriode === 'SEMUA' ? '' : parsePeriodeToMonthValue(filterRiwayatPeriode)}
+                  onChange={(e) => {
+                    if (!e.target.value) {
+                      setFilterRiwayatPeriode('SEMUA');
+                    } else {
+                      setFilterRiwayatPeriode(formatMonthValueToPeriode(e.target.value));
+                    }
+                  }}
+                  aria-label="Filter Periode Bulan dan Tahun"
+                  className="flex-1 px-3 py-2 rounded-lg border border-slate-300 text-xs font-semibold bg-white"
+                />
+                {filterRiwayatPeriode !== 'SEMUA' && (
+                  <button
+                    type="button"
+                    onClick={() => setFilterRiwayatPeriode('SEMUA')}
+                    className="px-2.5 py-2 rounded-lg bg-slate-200 hover:bg-slate-300 text-xs font-semibold text-slate-700"
+                  >
+                    Semua
+                  </button>
+                )}
+              </div>
               <select
                 value={filterRiwayatStatus}
                 onChange={(e) => setFilterRiwayatStatus(e.target.value)}
@@ -4436,10 +4626,15 @@ function KeuanganView({
   );
 }
 
-// ============================================================================
-// DATABASE WARGA (DENGAN TAMBAH/HAPUS BLOK & IMPORT TEMPEL EXCEL)
-// ============================================================================
-function DatabaseWargaView({ wargaList, setWargaList, bloks, setBloks, isAdmin, showNotification }) {
+function DatabaseWargaView({
+  wargaList,
+  setWargaList,
+  onTambahWargaCloud,
+  bloks,
+  setBloks,
+  isAdmin,
+  showNotification
+}) {
   const [newBlokName, setNewBlokName] = useState('');
   const [formWarga, setFormWarga] = useState({
     noRumah: '',
@@ -4479,27 +4674,35 @@ function DatabaseWargaView({ wargaList, setWargaList, bloks, setBloks, isAdmin, 
     showNotification(`Blok ${blokTarget} dihapus.`, 'info');
   };
 
-  const handleSaveWarga = (e) => {
+  const handleSaveWarga = async (e) => {
     e.preventDefault();
     if (!formWarga.noRumah.trim() || !formWarga.namaKK.trim()) return;
     if (editingId) {
-      setWargaList((prev) =>
-        prev.map((w) => (w.id === editingId ? { ...w, ...formWarga, iuranWajib: Number(formWarga.iuranWajib) || 50000 } : w))
-      );
+      const updatedWarga = {
+        id: editingId,
+        noRumah: formWarga.noRumah.trim(),
+        blok: formWarga.blok,
+        namaKK: formWarga.namaKK.trim(),
+        statusHuni: formWarga.statusHuni,
+        iuranWajib: Number(formWarga.iuranWajib) || 50000
+      };
+      setWargaList((prev) => prev.map((w) => (w.id === editingId ? updatedWarga : w)));
       setEditingId(null);
-      showNotification('Data warga diperbarui.');
+      showNotification('Data warga berhasil diperbarui.');
     } else {
-      setWargaList([
-        ...wargaList,
-        {
-          id: `w-${Date.now()}`,
-          noRumah: formWarga.noRumah.trim(),
-          blok: formWarga.blok,
-          namaKK: formWarga.namaKK.trim(),
-          statusHuni: formWarga.statusHuni,
-          iuranWajib: Number(formWarga.iuranWajib) || 50000
-        }
-      ]);
+      const wargaBaru = {
+        id: `w-${Date.now()}`,
+        noRumah: formWarga.noRumah.trim(),
+        blok: formWarga.blok,
+        namaKK: formWarga.namaKK.trim(),
+        statusHuni: formWarga.statusHuni,
+        iuranWajib: Number(formWarga.iuranWajib) || 50000
+      };
+      if (typeof onTambahWargaCloud === 'function') {
+        await onTambahWargaCloud(wargaBaru);
+      } else {
+        setWargaList((prev) => [...prev, wargaBaru]);
+      }
       showNotification('Warga baru ditambahkan ke database.');
     }
     setFormWarga({
@@ -4736,133 +4939,119 @@ function DatabaseWargaView({ wargaList, setWargaList, bloks, setBloks, isAdmin, 
 // ============================================================================
 // KELOLA AKUN WARGA (KETUA RT & ADMIN)
 // ============================================================================
-function KelolaAkunWargaView({ wargaList, akunWargaList, setAkunWargaList, showNotification }) {
+function KelolaAkunWargaView({ wargaList, currentUser, showNotification }) {
+  const [accounts, setAccounts] = useState([]);
   const [selectedRumah, setSelectedRumah] = useState(wargaList[0]?.noRumah || '');
   const [username, setUsername] = useState('');
   const [pin, setPin] = useState('');
+  const [role, setRole] = useState('warga');
+  const [fullName, setFullName] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
 
-  const handleCreateAccount = (e) => {
+  const loadAccounts = async () => {
+    setLoading(true);
+    try {
+      const result = await managePortalAccounts({ action: 'list_accounts' });
+      setAccounts(result.accounts || []);
+    } catch (error) {
+      showNotification(error.message || 'Gagal memuat akun dari server.', 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => { loadAccounts(); }, []);
+
+  const handleCreateAccount = async (e) => {
     e.preventDefault();
     const warga = wargaList.find((w) => w.noRumah === selectedRumah);
     if (!warga || !username.trim() || !pin.trim()) return;
-
-    if (akunWargaList.some((a) => a.username.toLowerCase() === username.trim().toLowerCase())) {
-      showNotification('Username sudah digunakan.', 'error');
-      return;
+    setSaving(true);
+    try {
+      await managePortalAccounts({
+        action: 'create_account',
+        username: username.trim().toLowerCase(),
+        pin: pin.trim(),
+        role,
+        noRumah: role === 'warga' ? warga.noRumah : null,
+        fullName: role === 'warga' ? warga.namaKK : fullName.trim(),
+      });
+      setUsername('');
+      setPin('');
+      setFullName('');
+      await loadAccounts();
+      showNotification(`Akun untuk ${warga.noRumah} berhasil dibuat.`);
+    } catch (error) {
+      showNotification(error.message || 'Gagal membuat akun.', 'error');
+    } finally {
+      setSaving(false);
     }
+  };
 
-    const newAcc = {
-      id: `ak-${Date.now()}`,
-      noRumah: warga.noRumah,
-      namaKK: warga.namaKK,
-      username: username.trim().toLowerCase(),
-      pin: pin.trim(),
-      aktif: true
-    };
-    setAkunWargaList([newAcc, ...akunWargaList]);
-    setUsername('');
-    setPin('');
-    showNotification(`Akun login untuk ${warga.noRumah} (${warga.namaKK}) berhasil dibuat.`);
+  const toggleAccount = async (account) => {
+    try {
+      await managePortalAccounts({ action: 'set_active', id: account.id, active: !account.active });
+      await loadAccounts();
+      showNotification(`Status akun ${account.username} berhasil diperbarui.`);
+    } catch (error) {
+      showNotification(error.message || 'Gagal memperbarui status akun.', 'error');
+    }
   };
 
   return (
     <div className="space-y-6">
       <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-4">
-        <h2 className="text-base font-bold text-slate-900">Buat Akun Login Warga</h2>
-        <form onSubmit={handleCreateAccount} className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+        <h2 className="text-base font-bold text-slate-900">Buat Akun Login</h2>
+        <p className="text-xs text-slate-500">PIN minimal 8 digit. PIN hanya dikirim ke Supabase Auth untuk diproses dan tidak disimpan di tabel Portal RT.</p>
+        <form onSubmit={handleCreateAccount} className="grid grid-cols-1 sm:grid-cols-5 gap-3 items-end">
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1">Pilih Rumah / Kepala Keluarga</label>
-            <select
-              value={selectedRumah}
-              onChange={(e) => setSelectedRumah(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs bg-white"
-            >
-              {wargaList.map((w) => (
-                <option key={w.id} value={w.noRumah}>
-                  {w.noRumah} - {w.namaKK}
-                </option>
-              ))}
+            <select disabled={role !== 'warga'} value={selectedRumah} onChange={(e) => setSelectedRumah(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs bg-white">
+              {wargaList.map((w) => <option key={w.id} value={w.noRumah}>{w.noRumah} - {w.namaKK}</option>)}
             </select>
           </div>
           <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">Jenis Akun</label>
+            <select value={role} onChange={(e) => setRole(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs bg-white">
+              <option value="warga">Warga</option>
+              {currentUser?.role === 'admin' && <><option value="ketua_rt">Ketua RT</option><option value="bendahara">Bendahara</option><option value="admin">Admin</option></>}
+            </select>
+          </div>
+          {role !== 'warga' && <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">Nama Pengurus *</label>
+            <input type="text" required value={fullName} onChange={(e) => setFullName(e.target.value)} placeholder="Nama lengkap" className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs" />
+          </div>}
+          <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1">Username Login *</label>
-            <input
-              type="text"
-              required
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              placeholder="Contoh: c103"
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs"
-            />
+            <input type="text" required minLength={3} maxLength={32} value={username} onChange={(e) => setUsername(e.target.value)} placeholder="Contoh: c103" className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs" />
           </div>
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">PIN Login *</label>
-            <input
-              type="text"
-              required
-              value={pin}
-              onChange={(e) => setPin(e.target.value)}
-              placeholder="Contoh: 1103"
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs"
-            />
+            <label className="block text-xs font-semibold text-slate-700 mb-1">PIN Baru (8–12 digit) *</label>
+            <input type="password" required minLength={8} maxLength={12} pattern="[0-9]{8,12}" inputMode="numeric" value={pin} onChange={(e) => setPin(e.target.value)} placeholder="PIN 8–12 digit" className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs" />
           </div>
-          <button type="submit" className="py-2 px-4 rounded-xl bg-[#047857] hover:bg-emerald-700 text-white text-xs font-bold">
-            + Buat Akun Warga
-          </button>
+          <button type="submit" disabled={saving} className="py-2 px-4 rounded-xl bg-[#047857] hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold">{saving ? 'Menyimpan...' : '+ Buat Akun'}</button>
         </form>
       </div>
 
       <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="bg-slate-100 text-slate-700 uppercase border-b border-slate-200">
-                <th className="py-3 px-4">No. Rumah</th>
-                <th className="py-3 px-4">Nama Kepala Keluarga</th>
-                <th className="py-3 px-4">Username</th>
-                <th className="py-3 px-4">PIN</th>
-                <th className="py-3 px-4">Status</th>
-                <th className="py-3 px-4 text-right">Aksi</th>
-              </tr>
-            </thead>
+            <thead><tr className="bg-slate-100 text-slate-700 uppercase border-b border-slate-200">
+              <th className="py-3 px-4">No. Rumah</th><th className="py-3 px-4">Nama</th><th className="py-3 px-4">Username</th><th className="py-3 px-4">Peran</th><th className="py-3 px-4">Status</th><th className="py-3 px-4 text-right">Aksi</th>
+            </tr></thead>
             <tbody className="divide-y divide-slate-200">
-              {akunWargaList.map((ak) => (
-                <tr key={ak.id} className="hover:bg-slate-50">
-                  <td className="py-3 px-4 font-bold text-slate-900">{ak.noRumah}</td>
-                  <td className="py-3 px-4">{ak.namaKK}</td>
-                  <td className="py-3 px-4 font-mono font-bold text-[#0F4C81]">{ak.username}</td>
-                  <td className="py-3 px-4 font-mono">{ak.pin}</td>
-                  <td className="py-3 px-4">
-                    <span
-                      className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
-                        ak.aktif ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-700'
-                      }`}
-                    >
-                      {ak.aktif ? 'Aktif' : 'Nonaktif'}
-                    </span>
-                  </td>
-                  <td className="py-3 px-4 text-right space-x-1.5">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setAkunWargaList((prev) =>
-                          prev.map((item) => (item.id === ak.id ? { ...item, aktif: !item.aktif } : item))
-                        )
-                      }
-                      className="px-2.5 py-1 rounded bg-blue-50 text-[#0F4C81] font-semibold"
-                    >
-                      {ak.aktif ? 'Nonaktifkan' : 'Aktifkan'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAkunWargaList((prev) => prev.filter((item) => item.id !== ak.id))}
-                      className="px-2.5 py-1 rounded bg-red-50 text-red-600 font-semibold"
-                    >
-                      Hapus
-                    </button>
-                  </td>
+              {loading ? <tr><td colSpan="6" className="py-5 px-4 text-center text-slate-500">Memuat akun...</td></tr> : accounts.map((account) => (
+                <tr key={account.id} className="hover:bg-slate-50">
+                  <td className="py-3 px-4 font-bold text-slate-900">{account.no_rumah || '-'}</td>
+                  <td className="py-3 px-4">{account.full_name}</td>
+                  <td className="py-3 px-4 font-mono font-bold text-[#0F4C81]">{account.username}</td>
+                  <td className="py-3 px-4">{account.role}</td>
+                  <td className="py-3 px-4"><span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${account.active ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-700'}`}>{account.active ? 'Aktif' : 'Nonaktif'}</span></td>
+                  <td className="py-3 px-4 text-right"><button type="button" onClick={() => toggleAccount(account)} className="px-2.5 py-1 rounded bg-blue-50 text-[#0F4C81] font-semibold">{account.active ? 'Nonaktifkan' : 'Aktifkan'}</button></td>
                 </tr>
               ))}
+              {!loading && accounts.length === 0 && <tr><td colSpan="6" className="py-5 px-4 text-center text-slate-500">Belum ada akun terdaftar.</td></tr>}
             </tbody>
           </table>
         </div>
@@ -4871,9 +5060,6 @@ function KelolaAkunWargaView({ wargaList, akunWargaList, setAkunWargaList, showN
   );
 }
 
-// ============================================================================
-// ASET INVENTARIS RT
-// ============================================================================
 function InventarisView({ inventarisList, setInventarisList, showNotification }) {
   const [formAset, setFormAset] = useState({
     nama: '',
@@ -5066,7 +5252,7 @@ function ProgramView({ programs, setPrograms, isPengurus, showNotification }) {
   });
   const [editingId, setEditingId] = useState(null);
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     if (!form.judul.trim()) return;
     if (editingId) {
@@ -5297,7 +5483,7 @@ function AbsensiView({ absensiList, setAbsensiList, wargaList, isPengurus, showN
       )}
 
       <div className="space-y-3">
-        {absensiList.map((abs) => (
+        {(absensiList || []).map((abs) => (
           <div key={abs.id} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -5307,9 +5493,9 @@ function AbsensiView({ absensiList, setAbsensiList, wargaList, isPengurus, showN
                 <span className="text-xs text-slate-500">{abs.tanggal}</span>
                 <h3 className="text-sm font-bold text-slate-900 mt-1">{abs.judulKegiatan}</h3>
               </div>
-              <span className="text-xs font-extrabold text-[#0F4C81]">{abs.hadirList.length} KK Hadir</span>
+              <span className="text-xs font-extrabold text-[#0F4C81]">{(abs.hadirList || []).length} KK Hadir</span>
             </div>
-            <p className="text-xs text-slate-600">Rumah hadir: {abs.hadirList.join(', ') || '-'}</p>
+            <p className="text-xs text-slate-600">Rumah hadir: { (abs.hadirList || []).join(', ') || '-' }</p>
             {isPengurus && (
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
                 <button
@@ -5689,53 +5875,24 @@ function RestrictedAccessView({ title, description, onOpenLogin }) {
   );
 }
 
-function LoginModal({ onClose, onLoginSuccess, akunWargaList }) {
-  const [mode, setMode] = useState('warga');
+function LoginModal({ onClose, onLoginSuccess }) {
   const [username, setUsername] = useState('');
-  const [pinWarga, setPinWarga] = useState('');
-  const [rolePengurus, setRolePengurus] = useState('ketua_rt');
-  const [pinPengurus, setPinPengurus] = useState('');
+  const [pin, setPin] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
-  const handleLoginWarga = (e) => {
+  const handleLogin = async (e) => {
     e.preventDefault();
     setErrorMsg('');
-    const found = akunWargaList.find(
-      (a) => a.username.toLowerCase() === username.trim().toLowerCase() && a.pin === pinWarga.trim()
-    );
-    if (!found) {
-      setErrorMsg('Username atau PIN warga salah. Hubungi Ketua RT jika belum memiliki akun.');
-      return;
+    setIsSubmitting(true);
+    try {
+      const profile = await loginWithUsernamePin(username, pin);
+      onLoginSuccess(profile);
+    } catch (error) {
+      setErrorMsg(error.message || 'Username atau PIN salah.');
+    } finally {
+      setIsSubmitting(false);
     }
-    if (!found.aktif) {
-      setErrorMsg('Akun Anda sedang dinonaktifkan oleh Ketua RT.');
-      return;
-    }
-    onLoginSuccess({
-      role: 'warga',
-      name: found.namaKK,
-      noRumah: found.noRumah,
-      username: found.username
-    });
-  };
-
-  const handleLoginPengurus = (e) => {
-    e.preventDefault();
-    setErrorMsg('');
-    const pins = {
-      admin: { pin: '1234', name: 'Administrator Sistem RT. 06' },
-      ketua_rt: { pin: '0616', name: 'Bpk. H. Ahmad Fauzi (Ketua RT. 06)' },
-      bendahara: { pin: '2026', name: 'Ibu Siti Aminah, S.E. (Bendahara RT. 06)' }
-    };
-    const target = pins[rolePengurus];
-    if (!target || pinPengurus.trim() !== target.pin) {
-      setErrorMsg('PIN Pengurus tidak sesuai.');
-      return;
-    }
-    onLoginSuccess({
-      role: rolePengurus,
-      name: target.name
-    });
   };
 
   return (
@@ -5750,107 +5907,28 @@ function LoginModal({ onClose, onLoginSuccess, akunWargaList }) {
             <X className="w-5 h-5" />
           </button>
         </div>
-
-        <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-xl">
-          <button
-            type="button"
-            onClick={() => {
-              setMode('warga');
-              setErrorMsg('');
-            }}
-            className={`py-2 rounded-lg text-xs font-bold transition ${
-              mode === 'warga' ? 'bg-white text-[#0F4C81]' : 'text-slate-600'
-            }`}
-          >
-            Login Warga
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMode('pengurus');
-              setErrorMsg('');
-            }}
-            className={`py-2 rounded-lg text-xs font-bold transition ${
-              mode === 'pengurus' ? 'bg-white text-[#0F4C81]' : 'text-slate-600'
-            }`}
-          >
-            Login Pengurus RT
-          </button>
-        </div>
-
         {errorMsg && (
-          <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-medium">
-            {errorMsg}
+          <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-medium">{errorMsg}</div>
+        )}
+        <form onSubmit={handleLogin} className="space-y-3">
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">Username</label>
+            <input type="text" required autoComplete="username" value={username}
+              onChange={(e) => setUsername(e.target.value)} placeholder="Masukkan username"
+              className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
           </div>
-        )}
-
-        {mode === 'warga' ? (
-          <form onSubmit={handleLoginWarga} className="space-y-3">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Username Warga</label>
-              <input
-                type="text"
-                required
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="Contoh: c102"
-                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">PIN Login</label>
-              <input
-                type="password"
-                required
-                value={pinWarga}
-                onChange={(e) => setPinWarga(e.target.value)}
-                placeholder="Masukkan PIN"
-                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
-              />
-            </div>
-            <p className="text-[11px] text-slate-500">
-              Demo Warga: username <code className="font-bold">c102</code> • PIN <code className="font-bold">1102</code>
-            </p>
-            <button
-              type="submit"
-              className="w-full py-2.5 rounded-xl bg-[#0F4C81] hover:bg-blue-900 text-white text-xs font-bold"
-            >
-              Masuk Sebagai Warga
-            </button>
-          </form>
-        ) : (
-          <form onSubmit={handleLoginPengurus} className="space-y-3">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Jabatan Pengurus</label>
-              <select
-                value={rolePengurus}
-                onChange={(e) => setRolePengurus(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
-              >
-                <option value="ketua_rt">Ketua RT. 06 (PIN: 0616)</option>
-                <option value="bendahara">Bendahara RT. 06 (PIN: 2026)</option>
-                <option value="admin">Admin Sistem (PIN: 1234)</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">PIN Akses Pengurus</label>
-              <input
-                type="password"
-                required
-                value={pinPengurus}
-                onChange={(e) => setPinPengurus(e.target.value)}
-                placeholder="Masukkan PIN Pengurus"
-                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
-              />
-            </div>
-            <button
-              type="submit"
-              className="w-full py-2.5 rounded-xl bg-[#047857] hover:bg-emerald-700 text-white text-xs font-bold"
-            >
-              Masuk Sebagai Pengurus
-            </button>
-          </form>
-        )}
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">PIN (8–12 digit)</label>
+            <input type="password" required inputMode="numeric" pattern="[0-9]{8,12}" minLength={8} maxLength={12}
+              autoComplete="current-password" value={pin} onChange={(e) => setPin(e.target.value)}
+              placeholder="Masukkan PIN baru Anda" className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+          </div>
+          <p className="text-[11px] text-slate-500">Login warga dan pengurus menggunakan username dan PIN yang terdaftar. PIN minimal 8 digit.</p>
+          <button type="submit" disabled={isSubmitting}
+            className="w-full py-2.5 rounded-xl bg-[#0F4C81] hover:bg-blue-900 disabled:opacity-60 text-white text-xs font-bold">
+            {isSubmitting ? 'Memverifikasi...' : 'Masuk ke Portal'}
+          </button>
+        </form>
       </div>
     </div>
   );
